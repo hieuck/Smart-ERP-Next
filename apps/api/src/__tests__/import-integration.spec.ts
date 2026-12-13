@@ -1,6 +1,8 @@
 import { createMockDb, createMockDrizzleService } from './db.mock';
 
 const mockDb = createMockDb();
+mockDb.onConflictDoNothing = jest.fn().mockReturnThis();
+mockDb.transaction = jest.fn(async (work: (db: typeof mockDb) => Promise<void>) => work(mockDb));
 const mockDrizzleService = createMockDrizzleService(mockDb);
 
 jest.mock('@smart-erp/database', () => ({ db: mockDb }));
@@ -99,7 +101,7 @@ describe('ImportService', () => {
       expect(preview.validRows).toBe(2);
       expect(preview.errorRows).toBe(1);
 
-      mockDb._queueSequence([{ id: 'p1', name: 'Good A' }, { id: 'p2', name: 'Good B' }]);
+      mockDb._queueSequence([[{ id: 'p1' }], [{ id: 'p2' }]]);
 
       const result = await service.confirmImport(TENANT_ID, preview.batchId);
 
@@ -120,7 +122,7 @@ describe('ImportService', () => {
 
       const preview = await service.previewProducts(TENANT_ID, buffer, 'test.xlsx');
 
-      mockDb._queueSequence([{ id: 'p-x' }]);
+      mockDb._queueSequence([[{ id: 'p-x' }]]);
       await service.confirmImport(TENANT_ID, preview.batchId);
 
       expect(mockDb.insert).toHaveBeenCalled();
@@ -132,7 +134,7 @@ describe('ImportService', () => {
 
   describe('getPreview', () => {
     it('returns undefined for non-existent batch', () => {
-      expect(service.getPreview('missing')).toBeUndefined();
+      expect(service.getPreview(TENANT_ID, 'missing')).toBeUndefined();
     });
 
     it('returns preview data for existing batch', async () => {
@@ -140,10 +142,11 @@ describe('ImportService', () => {
       mockDb._resolveWith([]);
 
       const preview = await service.previewProducts(TENANT_ID, buffer, 'test.xlsx');
-      const result = service.getPreview(preview.batchId);
+      const result = service.getPreview(TENANT_ID, preview.batchId);
 
       expect(result).toBeDefined();
       expect(result!.totalRows).toBe(1);
+      expect(service.getPreview('other-tenant', preview.batchId)).toBeUndefined();
     });
   });
 });

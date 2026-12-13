@@ -308,16 +308,16 @@ describe('controller delegation', () => {
     it('getPreview returns preview for existing batch', () => {
       service.getPreview.mockReturnValue({ batchId: 'b-1' });
 
-      const result = controller.getPreview('b-1');
+      const result = controller.getPreview(req, 'b-1');
 
-      expect(service.getPreview).toHaveBeenCalledWith('b-1');
+      expect(service.getPreview).toHaveBeenCalledWith('tenant-1', 'b-1');
       expect(result).toEqual({ batchId: 'b-1' });
     });
 
     it('getPreview throws when batch not found', () => {
       service.getPreview.mockReturnValue(undefined);
 
-      expect(() => controller.getPreview('missing'))
+      expect(() => controller.getPreview(req, 'missing'))
         .toThrow('Batch not found or expired');
     });
   });

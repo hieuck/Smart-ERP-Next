@@ -33,8 +33,8 @@ export class ImportController {
   }
 
   @Get('preview/:batchId')
-  getPreview(@Param('batchId') batchId: string) {
-    const preview = this.importService.getPreview(batchId);
+  getPreview(@Request() req: any, @Param('batchId') batchId: string) {
+    const preview = this.importService.getPreview(req.user.tenantId, batchId);
     if (!preview) throw new BadRequestException('Batch not found or expired');
     return preview;
   }
