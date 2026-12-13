@@ -1,4 +1,4 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { DrizzleService } from '../drizzle/drizzle.service';
 import { products } from '@smart-erp/database/schema';
 import * as XLSX from 'xlsx';
@@ -20,9 +20,15 @@ export interface ImportPreview {
   createdAt: string;
 }
 
+interface ImportBatch {
+  tenantId: string;
+  preview: ImportPreview;
+  confirming: boolean;
+}
+
 @Injectable()
 export class ImportService {
-  private batches = new Map<string, ImportPreview>();
+  private readonly batches = new Map<string, ImportBatch>();
 
   constructor(private readonly drizzle: DrizzleService) {}
 
@@ -36,7 +42,7 @@ export class ImportService {
 
     if (jsonData.length === 0) throw new BadRequestException('No data found in file');
 
-    const rows: ImportRow[] = jsonData.map((row: any, index: number) => {
+    const rows: ImportRow[] = jsonData.map((row: any) => {
       const errors: string[] = [];
       const data: Record<string, any> = {
         name: row.name || row.Name || row.Ten || row['Tên sản phẩm'] || row['Tên'] || '',
@@ -55,11 +61,21 @@ export class ImportService {
       if (!data.sku) errors.push('Missing SKU');
       if (data.price <= 0) errors.push('Price must be > 0');
 
-      return { rowNumber: index + 2, errors, data };
+      // SheetJS keeps the zero-based worksheet row even when it skips blank rows.
+      return { rowNumber: row.__rowNum__ + 1, errors, data };
     });
 
     const validRows = rows.filter(r => r.errors.length === 0);
     const errorRows = rows.filter(r => r.errors.length > 0);
+    const firstRowBySku = new Map<string, number>();
+    for (const row of validRows) {
+      const sku = String(row.data.sku);
+      const firstRow = firstRowBySku.get(sku);
+      if (firstRow !== undefined) {
+        throw new ConflictException(`Duplicate SKU in import batch (rows ${firstRow} and ${row.rowNumber})`);
+      }
+      firstRowBySku.set(sku, row.rowNumber);
+    }
 
     const preview: ImportPreview = {
       batchId: randomUUID(),
@@ -71,39 +87,59 @@ export class ImportService {
       createdAt: new Date().toISOString(),
     };
 
-    this.batches.set(preview.batchId, preview);
+    this.batches.set(preview.batchId, { tenantId, preview, confirming: false });
     return preview;
   }
 
   async confirmImport(tenantId: string, batchId: string): Promise<{ imported: number; errors: number }> {
-    const preview = this.batches.get(batchId);
-    if (!preview) throw new BadRequestException('Batch not found or expired');
-
-    const validRows = preview.rows.filter(r => r.errors.length === 0);
-    let imported = 0;
-
-    for (const row of validRows) {
-      await this.drizzle.db.insert(products).values({
-        tenantId,
-        name: row.data.name,
-        sku: row.data.sku,
-        price: row.data.price.toString(),
-        cost: row.data.cost?.toString() || '0',
-        stock: row.data.stock,
-        unit: row.data.unit,
-        category: row.data.category || null,
-        description: row.data.description || null,
-        minStock: row.data.minStock,
-        isActive: true,
-      });
-      imported++;
+    const batch = this.batches.get(batchId);
+    if (!batch || batch.tenantId !== tenantId) {
+      throw new BadRequestException('Batch not found or expired');
     }
+    if (batch.confirming) throw new ConflictException('Import batch is already being confirmed');
 
-    this.batches.delete(batchId);
-    return { imported, errors: preview.errorRows };
+    const { preview } = batch;
+    const validRows = preview.rows.filter(r => r.errors.length === 0);
+    batch.confirming = true;
+    try {
+      if (validRows.length > 0) {
+        await this.drizzle.db.transaction(async (tx) => {
+          for (const row of validRows) {
+            const inserted = await tx
+              .insert(products)
+              .values({
+                tenantId,
+                name: row.data.name,
+                sku: String(row.data.sku),
+                price: row.data.price.toString(),
+                cost: row.data.cost?.toString() || '0',
+                stock: row.data.stock,
+                unit: row.data.unit,
+                category: row.data.category || null,
+                description: row.data.description || null,
+                minStock: row.data.minStock,
+                isActive: true,
+              })
+              .onConflictDoNothing({ target: products.sku })
+              .returning({ id: products.id });
+
+            if (inserted.length === 0) {
+              throw new ConflictException('One or more import SKUs are unavailable');
+            }
+          }
+        });
+      }
+
+      this.batches.delete(batchId);
+      return { imported: validRows.length, errors: preview.errorRows };
+    } finally {
+      batch.confirming = false;
+    }
   }
 
-  getPreview(batchId: string): ImportPreview | undefined {
-    return this.batches.get(batchId);
+  getPreview(tenantId: string, batchId: string): ImportPreview | undefined {
+    const batch = this.batches.get(batchId);
+    if (!batch || batch.tenantId !== tenantId) return undefined;
+    return batch.preview;
   }
 }
